@@ -64,6 +64,10 @@ SECTORS = [
 BENCH = "SPY"
 LOOKBACK_1M = 21  # 거래일
 LOOKBACK_1W = 5
+LOOKBACK_3M = 63
+VOL_BASE = 20  # 거래대금을 견주는 기준 기간(거래일)
+# 구간: (1개월 상대강도 ≥ 0, 1주 상대강도 ≥ 0) → 이름. 코멘트 재료에만 쓴다
+PHASES = {(True, True): "주도", (True, False): "둔화", (False, True): "반등", (False, False): "부진"}
 RANK_BACKFILL = 10  # 순위 CSV가 비었을 때 가격으로 거슬러 채우는 거래일 수
 
 # 주도주 신호: 종목 목록이 정해지기 전까지 비워 둔다(비어 있으면 대시보드에서 구역을 숨긴다)
@@ -91,6 +95,10 @@ class Row:
     trend: str | None = None  # ↑ → ↓
     decimals: int = 2
     kind: str = "index"
+    # 아래는 그림에는 쓰지 않고 코멘트 재료(comment.py)에만 쓴다
+    w1: float | None = None  # 7일 전 대비(단위는 change 와 같다)
+    m1: float | None = None  # 30일 전 대비
+    asof: object = None  # 값의 기준일
 
 
 @dataclass
@@ -108,6 +116,18 @@ class SectorRow:
     above200: bool | None = None
     from_high: float | None = None
     rank_change: int | None = None  # 전주 대비(+면 순위 상승)
+    # 아래는 그림에는 쓰지 않고 코멘트 재료(comment.py)에만 쓴다
+    rank_d1: int | None = None  # 전 거래일 대비 순위 변화
+    rank_m1: int | None = None  # 30일 전 대비 순위 변화
+    m3: float | None = None  # 3개월(63거래일) 수익률 %
+    rs_w1: float | None = None  # SPY 대비 상대강도 %(1주)
+    rs_m1: float | None = None  # 1개월(순위 기준과 같은 값)
+    rs_m3: float | None = None  # 3개월
+    gap50: float | None = None  # 50일선 대비 %
+    vol_x: float | None = None  # 당일 거래대금 ÷ 직전 20일 평균
+    vol_x5: float | None = None  # 최근 5일 평균 거래대금 ÷ 그 앞 20일 평균
+    up_share: float | None = None  # 최근 20일 거래대금 중 오른 날 비중 %
+    phase: str | None = None  # 주도 | 둔화 | 반등 | 부진 (PHASES)
 
 
 @dataclass
@@ -118,39 +138,55 @@ class Collected:
     sectors: list[SectorRow] = field(default_factory=list)  # 순위순
     sector_date: object = None
     errors: list[str] = field(default_factory=list)
+    # 코멘트 재료용: SPY 수익률, 폭(오늘·전주), 묶음별 평균
+    bench: dict = field(default_factory=dict)
+    breadth: dict = field(default_factory=dict)
+    groups: dict = field(default_factory=dict)
 
 
-def _yahoo_closes(tickers: list[str], start: dt.date, adjust: bool):
-    """yfinance 종가 표(열=티커). 한 번에 받고, 빠진 티커는 하나씩 한 번 더 받는다."""
+def _yahoo_fields(tickers: list[str], start: dt.date, adjust: bool, fields: tuple[str, ...] = ("Close",)) -> dict:
+    """yfinance 일별 표 {항목: 표(열=티커)}. 한 번에 받고, 종가가 빠진 티커는 하나씩 한 번 더 받는다."""
     import pandas as pd
     import yfinance as yf
 
-    def download(tks):
+    def download(tks) -> dict:
         df = yf.download(tks, start=start.isoformat(), progress=False, auto_adjust=adjust, threads=False,
                          group_by="column")
         if df is None or df.empty:
-            return pd.DataFrame()
-        close = df["Close"]
-        if isinstance(close, pd.Series):
-            close = close.to_frame(tks[0])
-        close.index = pd.to_datetime(close.index).tz_localize(None).normalize()
-        return close
+            return {}
+        got = {}
+        for f in fields:
+            part = df[f]
+            if isinstance(part, pd.Series):
+                part = part.to_frame(tks[0])
+            part.index = pd.to_datetime(part.index).tz_localize(None).normalize()
+            got[f] = part
+        return got
 
-    out = pd.DataFrame()
+    out = {f: pd.DataFrame() for f in fields}
     try:
-        out = download(tickers)
+        out.update(download(tickers))
     except Exception as e:  # noqa: BLE001
         print(f"[경고] yfinance 일괄 받기 실패: {type(e).__name__}: {e}"[:200], file=sys.stderr)
     for t in tickers:
-        if t in out.columns and out[t].dropna().size >= 2:
+        close = out["Close"]
+        if t in close.columns and close[t].dropna().size >= 2:
             continue
         try:
             one = download([t])
-            if t in one.columns:
-                out = out.join(one[[t]], how="outer") if t not in out.columns else out.combine_first(one[[t]])
+            for f in fields:
+                if f in one and t in one[f].columns:
+                    cur = out[f]
+                    out[f] = cur.join(one[f][[t]], how="outer") if t not in cur.columns \
+                        else cur.combine_first(one[f][[t]])
         except Exception as e:  # noqa: BLE001
             print(f"[경고] yfinance {t} 실패: {type(e).__name__}: {e}"[:200], file=sys.stderr)
-    return out.sort_index()
+    return {f: df.sort_index() for f, df in out.items()}
+
+
+def _yahoo_closes(tickers: list[str], start: dt.date, adjust: bool):
+    """yfinance 종가 표(열=티커)."""
+    return _yahoo_fields(tickers, start, adjust)["Close"]
 
 
 def value_before(s, when):
@@ -168,7 +204,9 @@ def trend_arrow(change: float | None, kind: str) -> str | None:
 
 
 def collect_overnight(c: Collected) -> None:
-    start = now_kst().date() - dt.timedelta(days=15)
+    import pandas as pd
+
+    start = now_kst().date() - dt.timedelta(days=50)  # 1개월 전 값까지(그림은 마지막 두 값만 쓴다)
     closes = _yahoo_closes([t for _, t, _ in OVERNIGHT], start, adjust=False)
     print("[출처] Overnight: yfinance " + " ".join(t for _, t, _ in OVERNIGHT))
     for name, ticker, dec in OVERNIGHT:
@@ -180,6 +218,11 @@ def collect_overnight(c: Collected) -> None:
         else:
             row.value = float(s.iloc[-1])
             row.change = (s.iloc[-1] / s.iloc[-2] - 1) * 100
+            row.asof = s.index[-1]
+            for attr, days in (("w1", 7), ("m1", 30)):
+                ago = value_before(s, s.index[-1] - pd.Timedelta(days=days))
+                if ago:
+                    setattr(row, attr, (row.value / ago - 1) * 100)
         c.overnight.append(row)
 
 
@@ -228,13 +271,18 @@ def collect_liquidity(c: Collected) -> None:
             series[key] = s
             last, prev = float(s.iloc[-1]), float(s.iloc[-2])
             month_ago = value_before(s, s.index[-1] - pd.Timedelta(days=30))
+            week_ago = value_before(s, s.index[-1] - pd.Timedelta(days=7))
             row.value = last
+            row.asof = s.index[-1]
             if kind == "rate":
                 row.change = last - prev
                 m = None if month_ago is None else last - month_ago
+                row.w1 = None if week_ago is None else last - week_ago
             else:
                 row.change = (last / prev - 1) * 100
                 m = None if month_ago is None else (last / month_ago - 1) * 100
+                row.w1 = None if week_ago is None else (last / week_ago - 1) * 100
+            row.m1 = m
             row.trend = trend_arrow(m, kind)
             print(f"[출처] {name}: {src} ({s.index[-1]:%Y-%m-%d})")
         except Exception as e:  # noqa: BLE001
@@ -297,7 +345,8 @@ def collect_sectors(c: Collected) -> None:
 
     tickers = [BENCH] + [t for t, _, _ in SECTORS]
     start = now_kst().date() - dt.timedelta(days=420)  # 연초 대비·200일선·52주 고점
-    raw = _yahoo_closes(tickers, start, adjust=True)
+    got = _yahoo_fields(tickers, start, adjust=True, fields=("Close", "Volume"))
+    raw, raw_volume = got["Close"], got["Volume"]
     print(f"[출처] Sector: yfinance(수정주가) {BENCH} + {len(SECTORS)}개 ETF")
     rows = {t: SectorRow(t, n, g) for t, n, g in SECTORS}
     if BENCH not in raw.columns or raw[BENCH].dropna().size <= LOOKBACK_1M:
@@ -350,7 +399,141 @@ def collect_sectors(c: Collected) -> None:
             r.from_high = (own.iloc[-1] / own.tail(252).max() - 1) * 100
         if prev is not None and r.rank is not None and prev.get(t) == prev.get(t) and prev.get(t) is not None:
             r.rank_change = int(prev[t]) - r.rank
+    try:
+        _sector_extras(c, rows, raw, raw_volume, closes, ranks, last)
+    except Exception as e:  # noqa: BLE001  그림에는 쓰지 않는 값이라 실패해도 브리핑은 그대로 나간다
+        print(f"[경고] 섹터 코멘트 재료 계산 실패: {type(e).__name__}: {e}"[:200], file=sys.stderr)
     c.sectors = sorted(rows.values(), key=lambda r: (r.rank is None, r.rank or 0))
+
+
+def _session_done(day: dt.date) -> bool:
+    """day(미국 거래일)의 정규장이 끝난 뒤인지(뉴욕 16:05 이후). 장중이면 당일 거래대금이 덜 찬 값이다."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        ny = dt.datetime.now(ZoneInfo("America/New_York"))
+    except Exception:  # noqa: BLE001
+        return True
+    return ny.date() > day or (ny.hour, ny.minute) >= (16, 5)
+
+
+def _sector_extras(c: Collected, rows: dict, raw, raw_volume, closes, ranks, last: int) -> None:
+    """코멘트 재료(comment.py)용 지표: 기간별 상대강도, 순위 변화, 거래대금, 구간, 폭, 묶음별 평균."""
+    import pandas as pd
+
+    day = closes.index[last]
+    spy = closes[BENCH]
+
+    def ret(s, n):
+        if last - n < 0:
+            return None
+        v, a = s.iloc[last], s.iloc[last - n]
+        return (v / a - 1) * 100 if v == v and a == a and a else None
+
+    def rel(r_etf, r_spy):
+        """SPY 대비 상대강도 %(순위 기준과 같은 식: (1+ETF)/(1+SPY) − 1)."""
+        if r_etf is None or r_spy is None:
+            return None
+        return ((1 + r_etf / 100) / (1 + r_spy / 100) - 1) * 100
+
+    bench = {"d1": ret(spy, 1), "w1": ret(spy, LOOKBACK_1W), "m1": ret(spy, LOOKBACK_1M), "m3": ret(spy, LOOKBACK_3M)}
+    prev_year = spy[spy.index.year < day.year].dropna()
+    bench["ytd"] = (spy.iloc[last] / prev_year.iloc[-1] - 1) * 100 if len(prev_year) else None
+    c.bench = bench
+
+    def rank_row(when):
+        older = ranks[ranks.index <= when]
+        return older.iloc[-1] if len(older) else None
+
+    def old_rank(row, t):
+        v = None if row is None else row.get(t)
+        return None if v is None or pd.isna(v) else int(v)
+
+    prev_day = rank_row(closes.index[last - 1]) if last >= 1 else None
+    prev_week = rank_row(day - pd.Timedelta(days=7))
+    prev_month = rank_row(day - pd.Timedelta(days=30))
+
+    # 거래대금 = 종가 × 거래량(수정주가라 금액 자체는 쓰지 않고 비율만 쓴다). 장중 실행이면 비워 둔다
+    volume = None
+    if raw_volume is not None and not raw_volume.empty and _session_done(day.date()):
+        volume = raw_volume.reindex(closes.index)
+
+    for t, r in rows.items():
+        if r.rank is None:
+            continue
+        s = closes[t]
+        r.m3 = ret(s, LOOKBACK_3M)
+        r.rs_w1, r.rs_m1, r.rs_m3 = rel(r.w1, bench["w1"]), rel(r.m1, bench["m1"]), rel(r.m3, bench["m3"])
+        if r.rs_m1 is not None and r.rs_w1 is not None:
+            r.phase = PHASES[(round(r.rs_m1, 1) >= 0, round(r.rs_w1, 1) >= 0)]
+        own = raw[t].dropna()
+        own = own[own.index <= day]
+        if len(own) >= 50:
+            r.gap50 = (own.iloc[-1] / own.tail(50).mean() - 1) * 100
+        for attr, row in (("rank_d1", prev_day), ("rank_m1", prev_month)):
+            before = old_rank(row, t)
+            if before is not None:
+                setattr(r, attr, before - r.rank)
+        if volume is not None and t in volume.columns and last >= VOL_BASE + LOOKBACK_1W:
+            money = s * volume[t]
+            today, base = money.iloc[last], money.iloc[last - VOL_BASE:last].mean()  # 직전 20일(오늘 제외)
+            if today == today and base == base and base > 0:
+                r.vol_x = today / base
+            recent = money.iloc[last - LOOKBACK_1W + 1:last + 1].mean()  # 최근 5일
+            before5 = money.iloc[last - LOOKBACK_1W + 1 - VOL_BASE:last - LOOKBACK_1W + 1].mean()  # 그 앞 20일
+            if recent == recent and before5 == before5 and before5 > 0:
+                r.vol_x5 = recent / before5
+            window = money.iloc[last - VOL_BASE + 1:last + 1]  # 최근 20일(오늘 포함)
+            up_days = (s.diff() > 0).iloc[last - VOL_BASE + 1:last + 1]
+            total = window.sum()
+            if total == total and total > 0:
+                r.up_share = window[up_days].sum() / total * 100
+
+    ok = [r for r in rows.values() if r.rank is not None]
+
+    def count(attr, sign):
+        """소수 1자리로 반올림한 값 기준(재료에 적히는 숫자와 개수가 어긋나지 않게)."""
+        vals = [round(getattr(r, attr), 1) for r in ok if getattr(r, attr) is not None]
+        return sum(1 for v in vals if (v > 0 if sign > 0 else v < 0))
+
+    def above(n: int, cut) -> int:
+        k = 0
+        for r in ok:
+            own = raw[r.ticker].dropna()
+            own = own[own.index <= cut]
+            if len(own) >= n and own.iloc[-1] > own.tail(n).mean():
+                k += 1
+        return k
+
+    week_cut = closes.index[last - LOOKBACK_1W] if last >= LOOKBACK_1W else None
+    c.breadth = {
+        "n": len(ok),
+        "up_d1": count("d1", 1), "down_d1": count("d1", -1),
+        "up_w1": count("w1", 1), "down_w1": count("w1", -1),
+        "up_m1": count("m1", 1), "down_m1": count("m1", -1),
+        "beat_w1": count("rs_w1", 1), "beat_m1": count("rs_m1", 1), "beat_m3": count("rs_m3", 1),
+        "above50": sum(1 for r in ok if r.above50), "above200": sum(1 for r in ok if r.above200),
+        "above50_prev": None if week_cut is None else above(50, week_cut),
+        "above200_prev": None if week_cut is None else above(200, week_cut),
+        "near_high": sum(1 for r in ok if r.from_high is not None and round(r.from_high, 1) >= -3.0),
+    }
+
+    def avg(values):
+        values = [v for v in values if v is not None]
+        return sum(values) / len(values) if values else None
+
+    for key, (name, _) in GROUPS.items():
+        members = [r for r in ok if r.group == key]
+        if not members:
+            continue
+        c.groups[key] = {
+            "name": name, "n": len(members), "tickers": [r.ticker for r in sorted(members, key=lambda r: r.rank)],
+            "rank": avg([r.rank for r in members]),
+            "rank_w1": avg([old_rank(prev_week, r.ticker) for r in members]),
+            "rank_m1": avg([old_rank(prev_month, r.ticker) for r in members]),
+            "rs_w1": avg([r.rs_w1 for r in members]), "rs_m1": avg([r.rs_m1 for r in members]),
+            "above50": sum(1 for r in members if r.above50),
+        }
 
 
 def collect() -> Collected:
@@ -809,7 +992,7 @@ def prepare() -> Prepared:
     site += dash + render("섹터 전체표", lambda: render_full(c, today, "all"))
     print(f"[대시보드] {'월요일(주간판 포함)' if monday else '평일'}, 섹터 기준일 {day}, "
           + ", ".join(m.label for m in msgs))
-    return Prepared(msgs, errors, {"site": site})
+    return Prepared(msgs, errors, {"site": site, "collected": c})  # collected: 코멘트 재료(comment.py)용
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ docs/<오늘 날짜>.html 을 쓰고, index.html 을 그 페이지로 바꾸고,
 
 briefing.py 는 텔레그램 전송을 마친 뒤 build_from_briefing() 으로 전송 때 만든 이미지를 그대로 써서
 사이트를 만들고 docs/ 를 main 에 커밋·푸시한다(publish).
+오늘의 코멘트(comment.py)는 페이지가 만들어진 뒤에 오므로 add_comment() 가 맨 아래(메시지 6 뒤)에 끼워 넣는다.
+같은 날짜 페이지를 다시 만들 때는 이미 있던 코멘트를 그대로 옮긴다.
 블로그 한 줄 요약은 사람이 쓴 것만 쓴다: 같은 날짜 페이지가 이미 있으면 같은 글 URL의 요약을 이어 쓴다.
 """
 
@@ -294,6 +296,55 @@ def build_page(date_key: str, date_label: str, stamp: str, msgs: dict[int, list[
     return "".join(parts), page.used
 
 
+# ---------------------------------------------------------------------------
+# 오늘의 코멘트: 페이지가 만들어진 뒤에 맨 아래(메시지 6 뒤, footer 앞)에 넣는다
+# ---------------------------------------------------------------------------
+
+COMMENT_NO = 7
+COMMENT_TITLE = "오늘의 코멘트"
+_COMMENT_BLOCK = re.compile(rf'  <section id="m{COMMENT_NO}">\n.*?  </section>\n\n', re.S)
+_FOOTER = "  <footer>"
+
+
+def comment_block(text: str) -> str:
+    return section(COMMENT_NO, COMMENT_TITLE, f'    <div class="text">{esc(text.strip())}</div>\n')
+
+
+def put_comment(page_html: str, block: str) -> str:
+    """페이지 HTML 에 코멘트 구역을 넣는다(이미 있으면 바꾼다)."""
+    page_html = _COMMENT_BLOCK.sub("", page_html)
+    at = page_html.rfind(_FOOTER)
+    if at < 0:
+        raise ValueError("페이지에서 footer 를 찾지 못함")
+    return page_html[:at] + block + page_html[at:]
+
+
+def existing_comment(page: Path) -> str | None:
+    """이미 있는 코멘트 구역(HTML 그대로). 없으면 None."""
+    if not page.exists():
+        return None
+    m = _COMMENT_BLOCK.search(page.read_text(encoding="utf-8"))
+    return m.group(0) if m else None
+
+
+def add_comment(text: str, docs: Path = DOCS, date_key: str | None = None) -> Path:
+    """오늘 페이지에 코멘트를 넣고, index.html 이 같은 날짜 페이지면 함께 고친다. 페이지 경로를 돌려준다."""
+    date_key = date_key or now_kst().date().isoformat()
+    page = docs / f"{date_key}.html"
+    if not page.exists():
+        raise FileNotFoundError(f"{page.relative_to(ROOT)} 가 없음(사이트 페이지가 먼저 만들어져야 한다)")
+    block = comment_block(text)
+    before = page.read_text(encoding="utf-8")
+    page.write_text(put_comment(before, block), encoding="utf-8")
+    index = docs / "index.html"
+    if index.exists():
+        current = index.read_text(encoding="utf-8")
+        title = re.search(r"<title>.*?</title>", before)
+        if title and title.group(0) in current:  # index 가 이 날짜 페이지일 때만
+            index.write_text(put_comment(current, block), encoding="utf-8")
+    return page
+
+
 def ensure_noindex(path: Path) -> bool:
     """HTML <head> 에 검색 제외 표시가 없으면 넣는다. 넣었으면 True."""
     text = path.read_text(encoding="utf-8")
@@ -387,6 +438,9 @@ def build_site(msgs: dict[int, list[Message]], chart_msgs: list[tuple[str, Messa
     summaries = old_summaries(DOCS / f"{date_key}.html")
     text, used = build_page(date_key, date_label, f"{now:%H:%M} KST", msgs, chart_msgs, blogs, failed_blogs,
                             summaries, docs / "charts")
+    kept = existing_comment(DOCS / f"{date_key}.html")  # 같은 날짜를 다시 만들면 코멘트는 그대로 옮긴다
+    if kept:
+        text = put_comment(text, kept)
     page_path.write_text(text, encoding="utf-8")
     (docs / "index.html").write_text(text, encoding="utf-8")
     if (docs / "archive.html").exists():
@@ -426,8 +480,9 @@ def git(*args: str, timeout: int = 120):
     return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, timeout=timeout)
 
 
-def publish(date_key: str) -> str:
-    """docs/ 를 커밋하고 main(원격 기본 브랜치)에 푸시한다. 앞서가 있으면 main 을 합친 뒤 다시 푸시."""
+def publish(date_key: str, note: str = "") -> str:
+    """docs/ 를 커밋하고 main(원격 기본 브랜치)에 푸시한다. 앞서가 있으면 main 을 합친 뒤 다시 푸시.
+    note 는 커밋 메시지 뒤에 붙는 말(예: " 코멘트")."""
     import data_merge
 
     git("add", "docs")
@@ -436,7 +491,7 @@ def publish(date_key: str) -> str:
     ident = []
     if not git("config", "user.email").stdout.strip():
         ident = ["-c", "user.name=Owl Capital Briefing", "-c", "user.email=briefing@users.noreply.github.com"]
-    c = git(*ident, "commit", "-m", f"briefing {date_key}", "--", "docs")
+    c = git(*ident, "commit", "-m", f"briefing {date_key}{note}", "--", "docs")
     if c.returncode != 0:
         raise RuntimeError(f"커밋 실패: {c.stderr.strip()[-200:]}")
     target = data_merge.default_branch()

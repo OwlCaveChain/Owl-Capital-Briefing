@@ -254,7 +254,7 @@ def prepare() -> Prepared:
     except Exception as e:  # noqa: BLE001
         messages.append(Message("text", "Fear & Greed 타임라인 확인 실패", label="1-2 타임라인 실패 알림"))
         errors.append(f"타임라인 실패: {type(e).__name__}: {e}")
-    return Prepared(messages, errors)
+    return Prepared(messages, errors, {"values": v, "zone": zone(v["score"])})  # 코멘트 재료(comment.py)용
 
 
 if __name__ == "__main__":

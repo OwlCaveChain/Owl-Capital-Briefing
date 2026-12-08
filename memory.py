@@ -522,7 +522,8 @@ def prepare() -> Prepared:
         print(f"[출처] {NAME}: {', '.join(dict.fromkeys(sources))}")
     if not sources:
         return Prepared([Message("text", FAIL_TEXT, label="실패 알림")], errors)
-    return Prepared(to_messages(sections), errors)
+    # lines: 항목 이름이 든 글줄(차트로 보낸 항목도 포함). 코멘트 재료(comment.py)가 쓴다
+    return Prepared(to_messages(sections), errors, {"lines": ["\n".join(sec.lines) for sec in sections]})
 
 
 if __name__ == "__main__":

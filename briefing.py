@@ -5,9 +5,11 @@
 2) 대시보드 → 섹터 전체표 → (월요일) 주간판 → 1 → 2 → 3 → 4 순서로 텔레그램 전송
 3) 메시지 5: python charts.py (차트 6장 전송 + data/ 커밋·푸시, 대시보드·메시지 6 저장분 포함)
 4) 메시지 6: 메모리(DRAM ETF·7709·7747·DRAM 현물가) 전송(좌수 20거래일 이상 쌓인 항목은 차트)
-5) 사이트: 전송 때 만든 이미지로 docs/ 를 만들고 main 에 커밋·푸시(site_build.py).
+5) 코멘트 재료: 이번 실행의 숫자와 작성 지침을 out/digest.md 로 남긴다(comment.py).
+   코멘트 글은 이 스크립트가 아니라 실행을 맡은 Claude 가 재료를 읽고 써서 python comment.py send 로 보낸다
+6) 사이트: 전송 때 만든 이미지로 docs/ 를 만들고 main 에 커밋·푸시(site_build.py).
    실패해도 텔레그램 전송에는 영향이 없고, 실패 항목에 "사이트"로 남는다
-6) 메시지별 전송 결과를 한 줄씩 출력하고, 실패 항목이 있으면 종료 코드 1
+7) 메시지별 전송 결과를 한 줄씩 출력하고, 실패 항목이 있으면 종료 코드 1
 
 옵션
   --dry-run    전송 없이 out/에 이미지만 만들고 캡션을 출력 (charts.py도 --dry-run --no-commit,
@@ -24,105 +26,12 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# 실행 환경 점검(표준 라이브러리만 사용, 다른 모듈을 가져오기 전에)
-# 'python' 이 의존 패키지를 못 불러오는 인터프리터를 가리키면, 불러올 수 있는 다른 python3 로 다시 실행한다.
-# 그런 인터프리터가 없으면 지금 인터프리터에 requirements.txt 를 설치한다.
-# 폴더만 있고 불러오지 못하는 패키지(다른 파이썬 버전용으로 설치된 Pillow 등)를 잡으려고
-# 설치 여부가 아니라 실제 import 를 별도 프로세스에서 해 본다.
-# ---------------------------------------------------------------------------
+# 실행 환경 점검(deps.py, 표준 라이브러리만 사용): 의존 패키지를 못 불러오는 python 이면
+# 불러올 수 있는 다른 python3 로 다시 실행하거나 requirements.txt 를 설치한다. 다른 모듈을 가져오기 전에 한다.
+import deps  # noqa: E402
 
-# 모듈 이름: (실제로 해 볼 import 문, pip 패키지 이름)
-REQUIRED = {
-    "requests": ("import requests", "requests"),
-    "pandas": ("import pandas", "pandas"),
-    "PIL": ("from PIL import Image, ImageDraw, ImageFont", "pillow"),
-    "matplotlib": ("import matplotlib.pyplot", "matplotlib"),
-    "yfinance": ("import yfinance", "yfinance"),
-}
-_CHECK = (
-    "import os, sys\n"
-    "os.environ.setdefault('MPLBACKEND', 'Agg')\n"
-    "bad = []\n"
-    "for name, stmt in %r:\n"
-    "    try:\n"
-    "        exec(stmt)\n"
-    "    except Exception as e:\n"
-    "        bad.append(name + '\\t' + type(e).__name__ + ': ' + str(e)[:150].replace('\\n', ' '))\n"
-    "print('\\n'.join(bad))\n"
-    "sys.exit(1 if bad else 0)\n"
-) % ([(k, v[0]) for k, v in REQUIRED.items()],)
-
-
-def _broken(python: str) -> dict[str, str] | None:
-    """python 으로 의존 패키지를 실제로 불러와 본다. {못 불러온 모듈: 사유}. 실행 자체가 안 되면 None."""
-    try:
-        p = subprocess.run([python, "-c", _CHECK], capture_output=True, text=True, timeout=180)
-    except Exception:  # noqa: BLE001
-        return None
-    if p.returncode == 0:
-        return {}
-    bad = dict(ln.split("\t", 1) for ln in p.stdout.splitlines() if "\t" in ln)
-    return bad or None
-
-
-def _pip(args: list[str]) -> bool:
-    """pip install 을 시스템 보호 설정에 맞춰 차례로 시도한다."""
-    base = [sys.executable, "-m", "pip", "install", "-q", *args]
-    for extra in ([], ["--break-system-packages"], ["--user", "--break-system-packages"]):
-        try:
-            if subprocess.run(base + extra, timeout=600).returncode == 0:
-                return True
-        except Exception:  # noqa: BLE001
-            pass
-    return False
-
-
-def _restart(python: str, **env: str) -> None:
-    sys.stderr.flush()
-    sys.stdout.flush()
-    os.execve(python, [python, os.path.abspath(__file__), *sys.argv[1:]], {**os.environ, **env})
-
-
-def ensure_dependencies() -> None:
-    broken = _broken(sys.executable)
-    if broken == {}:
-        return
-    me = os.path.realpath(sys.executable)
-    detail = "; ".join(f"{m}({why})" for m, why in (broken or {"?": "점검 실행 실패"}).items())
-    print(f"[경고] {sys.executable}(Python {sys.version.split()[0]})에서 못 불러옴: {detail}", file=sys.stderr)
-    if os.environ.get("OWL_BRIEFING_REEXEC") != "1":
-        import shutil
-
-        names = ["python3"] + [f"python3.{v}" for v in range(14, 9, -1)]
-        cands = [shutil.which(n) for n in names] + [f"/usr/bin/{n}" for n in names] + \
-                [f"/usr/local/bin/{n}" for n in names]
-        seen = {me}
-        for c in cands:
-            if not c or not os.path.exists(c) or os.path.realpath(c) in seen:
-                continue
-            seen.add(os.path.realpath(c))
-            if _broken(c) == {}:
-                print(f"[경고] 패키지를 모두 불러오는 {c} 로 다시 실행합니다", file=sys.stderr)
-                _restart(c, OWL_BRIEFING_REEXEC="1")
-    if os.environ.get("OWL_BRIEFING_INSTALLED") == "1":
-        sys.exit(f"[briefing] 의존 패키지 설치 실패: {detail}. 브리핑을 보내지 못했습니다.")
-    req = Path(__file__).resolve().parent / "requirements.txt"
-    print(f"[경고] 쓸 수 있는 python3 를 찾지 못해 {sys.executable} 에 requirements.txt 설치", file=sys.stderr)
-    _pip(["-r", str(req)])
-    # 폴더는 있는데 못 불러오는 패키지는 pip 이 "이미 설치됨"으로 넘어가므로, 이 파이썬용으로 강제로 다시 받는다
-    still = _broken(sys.executable)
-    if still:
-        pkgs = [REQUIRED[m][1] for m in still if m in REQUIRED]
-        print(f"[경고] 설치 뒤에도 못 불러옴: {', '.join(still)} → {' '.join(pkgs)} 강제 재설치", file=sys.stderr)
-        _pip(["--ignore-installed", "--no-deps", *pkgs])
-    # 새로 생긴 site-packages 폴더는 재시작해야 sys.path 에 잡힌다
-    _restart(sys.executable, OWL_BRIEFING_REEXEC="1", OWL_BRIEFING_INSTALLED="1")
-
-
-ensure_dependencies()
+deps.ensure(__file__)
 
 import blog_feed  # noqa: E402
 import dashboard  # noqa: E402
@@ -178,6 +87,7 @@ def main() -> int:
         except TelegramError as e:
             print(f"[briefing] 텔레그램 확인 실패: {e}", file=sys.stderr)
 
+    (OUT_DIR / "digest.md").unlink(missing_ok=True)  # 지난 실행의 코멘트 재료가 남지 않게
     data_merge.merge_remote_data()
     setup_korean_font()
     items = ITEMS + AFTER_CHARTS
@@ -217,6 +127,19 @@ def main() -> int:
 
     for no, mod in AFTER_CHARTS:
         send(no, mod)
+
+    # 코멘트 재료: 실패해도 위 전송 결과에는 영향이 없다(코멘트만 건너뛰게 된다)
+    try:
+        import comment
+
+        log.append(f"코멘트 재료: {comment.write_digest(prepared)}")
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        reason = f"{type(e).__name__}: {e}"[:200]
+        log.append(f"코멘트 재료: 실패: {reason}")
+        failed.append(f"코멘트 재료: {reason}")
 
     # 사이트: 텔레그램 전송이 모두 끝난 뒤. 어떤 실패도 위 전송 결과에 영향을 주지 않는다
     if args.skip_site:
