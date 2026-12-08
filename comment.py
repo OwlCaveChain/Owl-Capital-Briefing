@@ -236,6 +236,34 @@ def _one_line(text: str) -> str:
     return " / ".join(ln.strip().removeprefix("· ") for ln in text.splitlines() if ln.strip())
 
 
+def _units_trend() -> list[str]:
+    """메모리 ETF 좌수의 1주·1개월 변화(실제 설정·환매). data/ 에 쌓인 기록으로 계산한다."""
+    import pandas as pd
+
+    import charts
+    from memory import CSOP_PRODUCTS, shares_text
+
+    items = [("DRAM ETF", "roundhill_DRAM_shares")] + [(p.label, f"csop_{p.code}_units") for p in CSOP_PRODUCTS]
+    out = []
+    for label, key in items:
+        s = charts.load_series(key).dropna()
+        if len(s) < 2:
+            continue
+        last, day = float(s.iloc[-1]), s.index[-1]
+        parts = []
+        for name, days in (("1주 전 대비", 7), ("1개월 전 대비", 30)):
+            old = s[s.index <= day - pd.Timedelta(days=days)]
+            if old.empty or not float(old.iloc[-1]):
+                continue
+            before = float(old.iloc[-1])
+            diff = last - before
+            parts.append(f"{name} 변화 없음" if round(diff / 1e4) == 0 else
+                         f"{name} {'+' if diff > 0 else ''}{shares_text(diff)}좌({_signed(diff / before * 100)})")
+        if parts:
+            out.append(f"  - {label} 좌수 추이({_md(day)} 기준 {shares_text(last)}좌): " + ", ".join(parts))
+    return out
+
+
 def _other_part(prepared: dict) -> list[str]:
     out = ["## 3. 그 밖의 브리핑 숫자 (괄호 안은 직전 값 대비 변화)"]
 
@@ -263,6 +291,10 @@ def _other_part(prepared: dict) -> list[str]:
     if lines:
         out.append("- 메모리 (좌수 변화는 실제 설정·환매다):")
         out += [f"  - {_one_line(block)}" for block in lines]
+        try:
+            out += _units_trend()
+        except Exception as e:  # noqa: BLE001  추이는 덤이라 실패해도 나머지 재료는 그대로 쓴다
+            print(f"[경고] 좌수 추이 계산 실패: {type(e).__name__}: {e}"[:200], file=sys.stderr)
     else:
         out.append(f"- 메모리: {FAILED}")
     return out + [""]
