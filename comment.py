@@ -96,12 +96,17 @@ def _sector_part(c) -> list[str]:
            "순위 변화는 +가 순위 상승이다. 구간은 1개월·1주 상대강도의 부호로 나눈다: "
            "주도(둘 다 +), 둔화(1개월 +, 1주 -), 반등(1개월 -, 1주 +), 부진(둘 다 -).",
            "거래대금(종가 × 거래량)은 금액이 아니라 평소와 견준 배율로만 적는다: 당일 = 오늘 ÷ 직전 20일 평균, "
-           "최근 5일 = 최근 5일 평균 ÷ 그 앞 20일 평균, 상승일 비중 = 최근 20일 거래대금 가운데 오른 날에 거래된 비율.",
+           "최근 5일 = 최근 5일 평균 ÷ 그 앞 20일 평균, 상승일 비중 = 최근 20일 거래대금 가운데 오른 날에 거래된 비율. "
+           "시장 전체가 한산하거나 붐빈 날에는 모든 ETF 배율이 함께 움직이므로 SPY 배율과 견주어 읽는다.",
            ""]
     if b:
         out += ["SPY 수익률: " + ", ".join(f"{label} {_signed(b.get(k))}" for k, label in
                                         (("d1", "1일"), ("w1", "1주"), ("m1", "1개월"), ("m3", "3개월"),
-                                         ("ytd", "연초 대비"))), ""]
+                                         ("ytd", "연초 대비")))]
+        if b.get("vol_x") is not None:
+            share = DASH if b.get("up_share") is None else f"{b['up_share']:.0f}%"
+            out.append(f"SPY 거래대금: 당일 {_times(b['vol_x'])}, 최근 5일 {_times(b.get('vol_x5'))}, 상승일 비중 {share}")
+        out.append("")
 
     has_volume = any(s.vol_x is not None for s in ranked)
     for s in ranked:
@@ -175,7 +180,8 @@ def _sector_part(c) -> list[str]:
         def fmt(items):
             return ", ".join(f"{s.ticker} {_times(s.vol_x)}(1일 {_signed(s.d1)})" for s in items)
 
-        out += ["### 요약: 거래대금이 몰린 곳 (당일 배율)",
+        spy = "" if b.get("vol_x") is None else f", SPY는 {_times(b['vol_x'])}"
+        out += [f"### 요약: 거래대금이 몰린 곳 (당일 배율{spy})",
                 f"- 평소보다 많음: {fmt(have[:TOP_MOVES])}",
                 f"- 평소보다 적음: {fmt(have[-TOP_MOVES:][::-1])}", ""]
     return out

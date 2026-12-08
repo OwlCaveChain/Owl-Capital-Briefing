@@ -458,6 +458,30 @@ def _sector_extras(c: Collected, rows: dict, raw, raw_volume, closes, ranks, las
     if raw_volume is not None and not raw_volume.empty and _session_done(day.date()):
         volume = raw_volume.reindex(closes.index)
 
+    def money_stats(t: str) -> tuple:
+        """(당일 ÷ 직전 20일 평균, 최근 5일 평균 ÷ 그 앞 20일 평균, 최근 20일 중 오른 날 비중 %). 없으면 None."""
+        if volume is None or t not in volume.columns or last < VOL_BASE + LOOKBACK_1W:
+            return None, None, None
+        s = closes[t]
+        money = s * volume[t]
+        x = x5 = share = None
+        today, base = money.iloc[last], money.iloc[last - VOL_BASE:last].mean()  # 직전 20일(오늘 제외)
+        if today == today and base == base and base > 0:
+            x = today / base
+        recent = money.iloc[last - LOOKBACK_1W + 1:last + 1].mean()  # 최근 5일
+        before5 = money.iloc[last - LOOKBACK_1W + 1 - VOL_BASE:last - LOOKBACK_1W + 1].mean()  # 그 앞 20일
+        if recent == recent and before5 == before5 and before5 > 0:
+            x5 = recent / before5
+        window = money.iloc[last - VOL_BASE + 1:last + 1]  # 최근 20일(오늘 포함)
+        up_days = (s.diff() > 0).iloc[last - VOL_BASE + 1:last + 1]
+        total = window.sum()
+        if total == total and total > 0:
+            share = window[up_days].sum() / total * 100
+        return x, x5, share
+
+    # 시장 전체(SPY)의 거래대금: ETF 배율을 읽을 때 기준선으로 쓴다
+    bench["vol_x"], bench["vol_x5"], bench["up_share"] = money_stats(BENCH)
+
     for t, r in rows.items():
         if r.rank is None:
             continue
@@ -474,20 +498,7 @@ def _sector_extras(c: Collected, rows: dict, raw, raw_volume, closes, ranks, las
             before = old_rank(row, t)
             if before is not None:
                 setattr(r, attr, before - r.rank)
-        if volume is not None and t in volume.columns and last >= VOL_BASE + LOOKBACK_1W:
-            money = s * volume[t]
-            today, base = money.iloc[last], money.iloc[last - VOL_BASE:last].mean()  # 직전 20일(오늘 제외)
-            if today == today and base == base and base > 0:
-                r.vol_x = today / base
-            recent = money.iloc[last - LOOKBACK_1W + 1:last + 1].mean()  # 최근 5일
-            before5 = money.iloc[last - LOOKBACK_1W + 1 - VOL_BASE:last - LOOKBACK_1W + 1].mean()  # 그 앞 20일
-            if recent == recent and before5 == before5 and before5 > 0:
-                r.vol_x5 = recent / before5
-            window = money.iloc[last - VOL_BASE + 1:last + 1]  # 최근 20일(오늘 포함)
-            up_days = (s.diff() > 0).iloc[last - VOL_BASE + 1:last + 1]
-            total = window.sum()
-            if total == total and total > 0:
-                r.up_share = window[up_days].sum() / total * 100
+        r.vol_x, r.vol_x5, r.up_share = money_stats(t)
 
     ok = [r for r in rows.values() if r.rank is not None]
 
