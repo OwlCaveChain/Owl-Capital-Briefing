@@ -12,7 +12,9 @@
      --force    검사에 걸리거나 오늘 이미 보냈어도 보낸다
 
 검사: 비어 있지 않을 것, 길이, 오늘 날짜의 재료가 있을 것, 비밀값이 없을 것,
-      코멘트에 나온 숫자(소수이거나 32 이상인 수)가 모두 재료에 있을 것.
+      코멘트에 나온 숫자(소수이거나 32 이상인 수)가 모두 재료에 있을 것,
+      ETF 를 짚은 문장의 소수가 그 ETF 의 것일 것(다른 ETF 의 숫자를 잘못 붙이지 않았을 것).
+      숫자 검사는 값이 재료에 있는지만 본다. 맞는 항목(1주인지 1개월인지)에 붙었는지까지는 보지 못한다.
 종료 코드: 0 성공, 1 전송 또는 사이트 실패, 2 검사에 걸려 보내지 않음.
 """
 
@@ -315,6 +317,58 @@ def unknown_numbers(body: str, data: str) -> list[str]:
     return list(dict.fromkeys(bad))
 
 
+ETF_HEAD = re.compile(r"^\d+위 (\S+) (\S+) \| 묶음 ")
+VALUE = re.compile(r"(\d+(?:,\d{3})*(?:\.\d+)?)(%p|%|배)?")
+SENTENCE = re.compile(r"(?<=[.!?])\s+|\n")
+
+
+def _values(text: str) -> set[tuple[float, str]]:
+    """글에 나온 (값, 단위) 쌍. 단위는 %p, %, 배, 없음."""
+    return {(round(float(n.replace(",", "")), 6), unit) for n, unit in VALUE.findall(text)}
+
+
+def split_data(data: str) -> tuple[dict[str, tuple[list[str], str]], str]:
+    """재료를 ({티커: ([티커, 이름], 그 ETF 블록)}, ETF 블록을 뺀 나머지)로 나눈다."""
+    blocks: dict[str, tuple[list[str], list[str]]] = {}
+    rest, current = [], None
+    for line in data.splitlines():
+        head = ETF_HEAD.match(line)
+        if head:
+            current = head.group(1)
+            blocks[current] = ([head.group(1), head.group(2)], [line])
+        elif current and line.startswith("  "):
+            blocks[current][1].append(line)
+        else:
+            current = None
+            rest.append(line)
+    return {t: (keys, "\n".join(lines)) for t, (keys, lines) in blocks.items()}, "\n".join(rest)
+
+
+def misplaced_numbers(body: str, data: str) -> list[str]:
+    """ETF 를 이름이나 티커로 짚은 문장에 있는 소수 가운데, 그 ETF 블록에도 ETF 밖 재료에도 없는 것.
+
+    다른 ETF 의 숫자를 잘못 옮긴 경우를 잡는다. ETF 를 짚지 않은 문장은 보지 않는다.
+    """
+    blocks, rest = split_data(data)
+    common = _values(rest)
+    bad = []
+    for sentence in SENTENCE.split(body):
+        named = [t for t, (keys, _) in blocks.items() if any(k in sentence for k in keys)]
+        if not named:
+            continue
+        allowed = set(common)
+        for t in named:
+            allowed |= _values(blocks[t][1])
+        plain = {v for v, _ in allowed}
+        for num, unit in VALUE.findall(sentence):
+            if "." not in num:
+                continue
+            v = round(float(num.replace(",", "")), 6)
+            if not ((v, unit) in allowed if unit else v in plain):
+                bad.append(f"{num}{unit}({'·'.join(named)} 문장)")
+    return list(dict.fromkeys(bad))
+
+
 def load_data() -> tuple[str | None, str]:
     """(재료 본문, 문제) — 재료가 없거나 오늘 것이 아니면 본문은 None."""
     if not DIGEST.exists():
@@ -346,6 +400,10 @@ def problems(body: str) -> list[str]:
         bad = unknown_numbers(body, data)
         if bad:
             out.append("재료에 없는 숫자: " + ", ".join(bad) + " (재료에 적힌 값 그대로 쓰거나 빼야 한다)")
+        wrong = misplaced_numbers(body, data)
+        if wrong:
+            out.append("그 ETF 의 재료에 없는 숫자: " + ", ".join(wrong)
+                       + " (값을 그 ETF 블록에 적힌 대로 고치거나, 숫자가 속한 ETF 의 이름·티커를 같은 문장에 쓴다)")
     try:
         import site_build
 
